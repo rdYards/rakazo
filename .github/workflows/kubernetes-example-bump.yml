@@ -1,0 +1,114 @@
+name: Kubernetes example bump
+
+# docs/examples/kubernetes pins the app and computer images by digest, and a digest exists only
+# once a release tag has published its images. Without this, the example stays on whichever build
+# it was written against and new installs miss every later fix.
+on:
+  workflow_run:
+    workflows: [publish-server-image]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable release tag whose images the example should pin (vX.Y.Z)
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: kubernetes-example-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Pin the example to the release
+    # workflow_run runs this file from the default branch. publish-server-image starts on a push
+    # only for release tags, so a successful push run means that tag's images are published.
+    # The example names this repository's images, so a fork has nothing to pin.
+    if: >-
+      github.repository == 'rakazobot/rakazo' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Resolve the release
+        id: release
+        env:
+          TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          stable='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if ! [[ "$TAG" =~ $stable ]]; then
+            echo "$TAG is not a stable release tag; leaving the example alone."
+            exit 0
+          fi
+          # A patch to an older release line must not move the example backwards.
+          newest="$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | grep -E "$stable" | sort -V | tail -n 1)"
+          if [ "$TAG" != "$newest" ]; then
+            echo "$TAG is older than $newest; leaving the example alone."
+            exit 0
+          fi
+          git fetch --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse "$TAG^{commit}")" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        if: steps.release.outputs.tag != ''
+      - name: Repin the example
+        if: steps.release.outputs.tag != ''
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          REVISION: ${{ steps.release.outputs.revision }}
+        run: node scripts/release/pin-kubernetes-example.mjs "$TAG" "$REVISION"
+      - name: Push branch and open PR
+        if: steps.release.outputs.tag != ''
+        env:
+          # The workflow token can neither open PRs nor start CI on what it pushes.
+          GH_TOKEN: ${{ secrets.GH_DEPENDENCY_UPDATES_PAT }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "The example already pins $TAG."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          branch="release/kubernetes-example-$TAG"
+          git checkout -B "$branch"
+          git commit -am "Pin the Kubernetes example to the $TAG images"
+          if gh pr list --state open --head "$branch" --json number,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository == false) | .number' | grep -q .; then
+            echo "PR already open for $branch; leaving it in place."
+            exit 0
+          fi
+          # Only replace a leftover branch when its tip is a commit this workflow pushed.
+          if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1; then
+            git fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+            tip_author="$(git log -1 --format='%an' "origin/$branch")"
+            if [ "$tip_author" != "github-actions[bot]" ]; then
+              echo "Refusing to overwrite $branch: latest commit by $tip_author was not pushed by this workflow."
+              exit 1
+            fi
+          fi
+          gh auth setup-git
+          git push --force-with-lease="refs/heads/$branch" -u origin "$branch"
+          gh pr create --title "Pin the Kubernetes example to the $TAG images" --body "$(cat <<EOF
+          ## What
+
+          Point the Kubernetes example and its guide at the app and computer images published for $TAG.
+
+          ## Why
+
+          The example pins images by digest, so it stays on an old build, without later fixes, until someone moves it. This automated PR follows each stable release.
+
+          ## Tested
+
+          The digests were read from the registry for the \`$TAG\` tags after the images were published. Not tested: rendering the example or installing it on a cluster.
+          EOF
+          )"
