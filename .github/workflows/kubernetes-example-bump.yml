@@ -26,7 +26,7 @@ jobs:
     # only for release tags, so a successful push run means that tag's images are published.
     # The example names this repository's images, so a fork has nothing to pin.
     if: >-
-      github.repository == 'rakazobot/rakazo' &&
+      !github.event.repository.fork &&
       (github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
     runs-on: ubuntu-latest
@@ -112,3 +112,6 @@ jobs:
           The digests were read from the registry for the \`$TAG\` tags after the images were published. Not tested: rendering the example or installing it on a cluster.
           EOF
           )"
+          # Nobody has to merge this by hand where the repository allows auto-merge.
+          gh pr merge "$branch" --auto --squash ||
+            echo "::notice::Auto-merge is not enabled for this repository; merge the PR by hand."
